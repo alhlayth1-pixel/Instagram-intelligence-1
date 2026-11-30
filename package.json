@@ -1,0 +1,10 @@
+{
+  "name": "instagram-intelligence",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Instagram Intelligence: direct-browsing lead discovery with permanent deduplication, exposed as an MCP server.",
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node src/server.mjs", "test": "node --test test/*.test.mjs" },
+  "dependencies": { "pg": "^8.13.0", "playwright": "1.61.0" }
+}
