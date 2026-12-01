@@ -14,6 +14,12 @@ Built under a hard **$0 budget**: GitHub + Render free web service + Neon free P
 `src/browser/*` (Playwright manager with encrypted session in Postgres, Instagram navigation/extraction, human-assist page) is separate from extraction/analysis (`src/jobs.mjs`, `src/contacts.mjs`), storage (`src/leads.mjs`, `db/schema.sql`) and spreadsheets (`src/export.mjs`, `src/xlsx.mjs`, dependency-free).
 Durable state lives only in Neon Postgres (Render's free filesystem is wiped on every deploy).
 
+## Laptop mode (recommended)
+Render's free instance has a 0.1 CPU share, which is too slow for Instagram's pages, and Instagram trusts a home connection far more than a datacenter IP.
+So the cloud server runs with `BROWSER_MODE=remote` (Claude connection, exports, delivery rules, database) and a small **worker on your laptop** opens a normal, visible Chrome window and does the browsing.
+The worker only makes outbound connections to the database (no tunnel, no open port) and picks up queued searches and live browser commands from it. If the laptop is off, searches wait in the queue.
+Setup: install Node.js LTS, unzip this project, put `env.txt` next to `start-worker.bat` (Windows) or `start-worker.command` (macOS), run it, log in to Instagram in the Chrome window once. `env.txt` holds the database password: never commit or share it.
+
 ## Environment variables
 | name | purpose |
 |---|---|
@@ -22,6 +28,8 @@ Durable state lives only in Neon Postgres (Render's free filesystem is wiped on 
 | `OWNER_PASSPHRASE` | >= 12 chars; the owner login for the OAuth consent page and `/assist` (required) |
 | `MCP_STATIC_TOKEN` | optional bearer token for clients that cannot do OAuth (Claude Code, scripts) |
 | `IG_USERNAME`, `IG_PASSWORD` | optional; otherwise log in once through `/assist` (no password ever needs to be shared) |
+| `BROWSER_MODE` | `remote` on the server when the browser runs in the laptop worker (default `local`) |
+| `HEADED`, `BROWSER_CHANNEL`, `WORKER_NAME` | worker only: `1` = visible window, `chrome` = use installed Google Chrome |
 | `IG_TIMEZONE`, `IG_LOCALE` | browser timezone/locale, default `Asia/Dubai`, `en-US` |
 | `DAILY_PROFILE_BUDGET`, `MAX_PROFILES_PER_RUN`, `POSTS_TO_SCAN` | safety limits (150/24h, 40, 12) |
 
