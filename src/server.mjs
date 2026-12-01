@@ -38,7 +38,7 @@ export function createApp({ oauth, mcp, assist, leads, query }) {
         }
         return text(200, JSON.stringify({ ok: true, version: cfg.version, uptime_s: Math.round(process.uptime()) }), 'application/json');
       }
-      if (path === '/' && req.method === 'GET') return text(200, `Instagram Intelligence ${cfg.version}\nMCP endpoint: ${resourceUrl()}\nHuman-assist page: ${cfg.publicUrl}/assist\nHealth: ${cfg.publicUrl}/healthz\n`);
+      if (path === '/' && (req.method === 'GET' || req.method === 'HEAD')) return text(200, `Instagram Intelligence ${cfg.version}\nMCP endpoint: ${resourceUrl()}\nHuman-assist page: ${cfg.publicUrl}/assist\nHealth: ${cfg.publicUrl}/healthz\n`);
 
       const hasBody = req.method === 'POST' || req.method === 'PUT';
       const body = hasBody ? await readBody(req) : '';
@@ -98,7 +98,7 @@ async function main() {
       await new Promise((r) => setTimeout(r, 3000 * attempt));
     }
   }
-  await jobs.recoverOnStart();
+  if (cfg.browserMode !== 'remote') await jobs.recoverOnStart(); // in remote mode runs belong to the laptop worker
   await q('select release_stale_exports()').catch((e) => warn('release_stale_failed', { message: e.message }));
   await pgStore.cleanup().catch(() => {});
 

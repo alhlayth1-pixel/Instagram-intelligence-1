@@ -36,17 +36,24 @@ async function loadState() {
 
 async function launch() {
   const t0 = Date.now();
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--disable-default-apps', '--mute-audio', '--no-first-run', '--js-flags=--max-old-space-size=192'],
-  });
+  // Container (headless) needs sandbox/memory flags; a visible laptop browser uses normal Chrome defaults.
+  const args = cfg.headed ? [] : ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--disable-default-apps', '--mute-audio', '--no-first-run', '--renderer-process-limit=1', '--disable-site-isolation-trials', '--disable-features=site-per-process,IsolateOrigins,Translate,BackForwardCache', '--js-flags=--max-old-space-size=192'];
+  const opts = { headless: !cfg.headed, args };
+  let browser = null;
+  if (cfg.browserChannel) {
+    try { browser = await chromium.launch({ ...opts, channel: cfg.browserChannel }); } catch (e) { warn('channel_launch_failed', { channel: cfg.browserChannel, message: String(e.message).slice(0, 200) }); }
+  }
+  if (!browser) browser = await chromium.launch(opts);
   const version = browser.version();
-  const ua = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
   const storageState = await loadState();
-  const ctx = await browser.newContext({ userAgent: ua, viewport: { width: 1280, height: 900 }, locale: cfg.ig.locale, timezoneId: cfg.ig.timezone, ...(storageState ? { storageState } : {}) });
-  ctx.setDefaultTimeout(20000);
-  ctx.setDefaultNavigationTimeout(35000);
-  // Save bandwidth/RAM: images, video and fonts are not needed for extraction (assist mode re-enables images).
+  const ctxOpts = cfg.headed
+    ? { viewport: null, ...(storageState ? { storageState } : {}) } // real window, real locale/timezone/user agent
+    : { userAgent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`, viewport: { width: 1280, height: 900 }, locale: cfg.ig.locale, timezoneId: cfg.ig.timezone, ...(storageState ? { storageState } : {}) };
+  const ctx = await browser.newContext(ctxOpts);
+  ctx.setDefaultTimeout(cfg.headed ? 30000 : 20000);
+  ctx.setDefaultNavigationTimeout(cfg.headed ? 45000 : 35000);
+  st.allowImages = cfg.headed;
+  // Headless on a small server: skip images/video/fonts to save RAM/CPU (assist mode can re-enable images).
   await ctx.route('**/*', (route) => {
     const t = route.request().resourceType();
     if (!st.allowImages && (t === 'image' || t === 'media' || t === 'font')) return route.abort();
@@ -56,7 +63,7 @@ async function launch() {
   page.on('framenavigated', (f) => { if (f === page.mainFrame()) st.url = f.url(); });
   browser.on('disconnected', () => { warn('browser_disconnected'); Object.assign(st, { browser: null, ctx: null, page: null }); });
   Object.assign(st, { browser, ctx, page, launchedAt: Date.now(), version, lastUse: Date.now() });
-  info('browser_launched', { version, ms: Date.now() - t0, sessionRestored: !!storageState, rssMb: Math.round(process.memoryUsage().rss / 1048576) });
+  info('browser_launched', { version, ms: Date.now() - t0, headed: cfg.headed, channel: cfg.browserChannel || 'bundled', sessionRestored: !!storageState, rssMb: Math.round(process.memoryUsage().rss / 1048576) });
   if (!st.idleTimer) st.idleTimer = setInterval(idleCheck, 30000).unref();
   return page;
 }

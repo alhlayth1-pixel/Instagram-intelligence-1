@@ -28,18 +28,21 @@ const loginPage = (err = '') => `<!doctype html><html lang="en"><head>${HEAD}<ti
 
 const viewer = `<!doctype html><html lang="en"><head>${HEAD}<title>Assist</title></head><body><main>
 <h1>Live browser</h1><p>Click on the picture to click in the browser. Use the box to type (passwords too), then press the key buttons. When Instagram shows your feed, press <b>Save session</b>.</p>
-<div class="card"><img id="shot" alt="browser view"><div id="msg"></div>
+<div class="card"><p id="hint">The free server is slow: after pressing a button wait up to a minute for the page to draw. The picture refreshes every few seconds; use Refresh if needed.</p><img id="shot" alt="browser view"><div id="msg"></div><div id="state" style="font-size:12px;color:var(--mut);word-break:break-all;margin-top:6px"></div>
 <div class="row"><input id="txt" placeholder="Type here" size="28" autocomplete="off"><button onclick="act({action:'type',text:txt.value}).then(()=>txt.value='')">Type</button>
 <button onclick="act({action:'key',key:'Tab'})">Tab</button><button onclick="act({action:'key',key:'Enter'})">Enter</button><button onclick="act({action:'key',key:'Backspace'})">Backspace</button></div>
 <div class="row"><button onclick="act({action:'goto',url:'https://www.instagram.com/accounts/login/'})">Login page</button><button onclick="act({action:'goto',url:'https://www.instagram.com/'})">Instagram home</button>
-<button onclick="act({action:'images',on:true})">Show pictures</button><button class="go" onclick="act({action:'save'})">Save session</button></div></div></main>
+<button onclick="act({action:'images',on:true})">Show pictures</button><button onclick="refresh(true)">Refresh</button><button class="go" onclick="act({action:'save'})">Save session</button></div></div></main>
 <script>
 const img=document.getElementById('shot'),msg=document.getElementById('msg'),txt=document.getElementById('txt');
 async function act(b){try{const r=await fetch('/assist/act',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'assist'},body:JSON.stringify(b)});const j=await r.json();msg.textContent=j.message||j.error||'';refresh()}catch(e){msg.textContent='Request failed: '+e.message}}
 img.addEventListener('click',e=>{const r=img.getBoundingClientRect();act({action:'click',x:Math.round((e.clientX-r.left)*(img.naturalWidth/r.width)),y:Math.round((e.clientY-r.top)*(img.naturalHeight/r.height))})});
 txt.addEventListener('keydown',e=>{if(e.key==='Enter'){act({action:'type',text:txt.value}).then(()=>txt.value='')}});
-function refresh(){if(!document.hidden)img.src='/assist/shot?t='+Date.now()}
-setInterval(refresh,1500);refresh();
+const st=document.getElementById('state');
+async function refreshState(){try{const r=await fetch('/assist/state');const j=await r.json();st.textContent=j.error?('browser: '+j.error):('page: '+j.state+' | '+j.url+' | title: '+(j.title||'(none)')+' | text: '+(j.snippet||'(empty)'))}catch(e){st.textContent='state failed: '+e.message}}
+img.onerror=()=>{msg.textContent='Could not get a picture yet (browser starting?). Press Refresh in a few seconds.'};
+function refresh(force){if(force||!document.hidden){img.src='/assist/shot?t='+Date.now();refreshState()}}
+setInterval(refresh,5000);refresh();
 </script></body></html>`;
 
 export async function handleAssist(req, res, url, bodyText, ip) {
@@ -47,6 +50,11 @@ export async function handleAssist(req, res, url, bodyText, ip) {
   if (!path.startsWith('/assist')) return false;
   const html = (status, body, extra = {}) => { res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'", ...extra }); res.end(body); };
   const json = (status, o) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
+
+  if (cfg.browserMode === 'remote') {
+    html(200, `<!doctype html><html lang="en"><head>${HEAD}<title>Assist</title></head><body><main><h1>The browser runs on your laptop</h1><div class="card"><p>In this setup Instagram is opened by the laptop worker in a normal Chrome window. Start the worker (start-worker), log in to Instagram in that window and finish any verification there. Nothing needs to be done on this page.</p></div></main></body></html>`);
+    return true;
+  }
 
   if (path === '/assist/login' && req.method === 'POST') {
     if (rateLimited('assistlogin:' + ip, 8, 600e3)) return html(429, loginPage('Too many attempts. Wait a few minutes.')), true;
@@ -62,6 +70,11 @@ export async function handleAssist(req, res, url, bodyText, ip) {
   }
   if (path === '/assist' && req.method === 'GET') return html(200, authed(req) ? viewer : loginPage()), true;
   if (!authed(req)) { json(401, { error: 'not authorised' }); return true; }
+
+  if (path === '/assist/state' && req.method === 'GET') {
+    try { json(200, await ig.pageDiagnostics(await bm.getPage())); } catch (e) { json(200, { error: e.message }); }
+    return true;
+  }
 
   if (path === '/assist/shot' && req.method === 'GET') {
     try {

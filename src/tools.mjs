@@ -9,6 +9,8 @@ import { contactCell } from './export.mjs';
 import { signedUrl } from './links.mjs';
 import { normUsername, normKeyword } from './normalize.mjs';
 import { runSelfTest } from './selftest.mjs';
+import { runBrowserAction, workerStatus } from './remote.mjs';
+import { loginHint } from './browser/session.mjs';
 
 const ok = (text, data) => ({ text, data });
 const bad = (text, data) => ({ text, data, isError: true });
@@ -60,7 +62,7 @@ function runText(r, assistUrl) {
   if (p.skipped?.length) lines.push(`Skipped ${p.skipped.length} (e.g. ${p.skipped.slice(0, 3).map((s) => `${s.username ? '@' + s.username : s.query}: ${s.reason}`).join('; ')})`);
   const fresh = leads.filter((l) => l.was_new);
   if (fresh.length) lines.push('New leads: ' + fresh.slice(0, 10).map((l) => `@${l.username} [${l.contact_status === 'FOUND' ? [l.email, l.phone, l.whatsapp].filter(Boolean).join(' / ') : l.contact_status === 'NOT_FOUND' ? 'contact: not found' : 'contact: scan incomplete'}]`).join('; '));
-  if (run.status === 'NEEDS_HUMAN') lines.push(`Action needed: open ${assistUrl} (owner passphrase), complete the Instagram login/verification, then start the search again.`);
+  if (run.status === 'NEEDS_HUMAN') lines.push(`Action needed: ${loginHint()} Then start the search again.`);
   else if (r.active) lines.push('Still working — call instagram_get_run again in ~30-60 seconds.');
   else if (run.status === 'COMPLETED') lines.push('Next: instagram_export to get the Excel/CSV of the new leads.');
   return lines.join('\n');
@@ -76,53 +78,48 @@ async function waitForRun(id, seconds) {
   return r;
 }
 
-async function requireSession(page) {
-  const s = await ig.ensureSession(page, cfg.ig);
-  if (s.ok) { await bm.saveSession('VALID', 'verified by tool call'); return null; }
-  await bm.setSessionStatus(s.state === 'challenge' ? 'CHALLENGE' : s.state === 'rate_limited' ? 'BLOCKED' : 'EXPIRED', s.state).catch(() => {});
-  return `Instagram session is not usable (${s.state}). Open ${cfg.publicUrl}/assist, enter the owner passphrase, log in / complete the verification in the live browser, press "Save session", then retry.`;
-}
-
 export function buildTools() {
   const assistUrl = `${cfg.publicUrl}/assist`;
   const T = [];
   const add = (name, title, description, inputSchema, annotations, handler) => T.push({ name, title, description, inputSchema, annotations, handler });
 
-  add('instagram_check_connection', 'Check connection', 'Checks the database, the browser and the saved Instagram session. Use deep=true to actually open Instagram in the browser and verify the login (slower, uses the browser).',
+  add('instagram_check_connection', 'Check connection', 'Checks the database, the browser (or the laptop worker) and the saved Instagram session. Use deep=true to actually open Instagram in the browser and verify the login (slower, uses the browser).',
     obj({ deep: { type: 'boolean', description: 'Open Instagram and verify login. Default false.' } }), RO_WEB, async (a) => {
-      const out = { server: { version: cfg.version, public_url: cfg.publicUrl, node: process.version }, database: {}, browser: bm.status(), instagram: {} };
+      const remote = cfg.browserMode === 'remote';
+      const out = { server: { version: cfg.version, public_url: cfg.publicUrl, node: process.version, browser_mode: cfg.browserMode }, database: {}, browser: remote ? await workerStatus().catch(() => ({ online: false })) : bm.status(), instagram: {} };
       try {
         const r = (await q('select now() as now, (select max(version) from schema_migrations) as schema_version, (select count(*)::int from leads) as leads')).rows[0];
         out.database = { ok: true, schema_version: r.schema_version, leads_stored: r.leads };
       } catch (e) { out.database = { ok: false, error: e.message }; }
       const s = await bm.sessionRow().catch(() => null);
-      out.instagram = { credentials_in_env: !!(cfg.ig.username && cfg.ig.password), saved_session: s ? { status: s.status, has_state: s.has_state, last_ok_at: shortDate(s.last_ok_at), note: s.note } : { status: 'NONE' }, assist_page: assistUrl };
+      out.instagram = { credentials_in_env: !!(cfg.ig.username && cfg.ig.password), saved_session: s ? { status: s.status, has_state: s.has_state, last_ok_at: shortDate(s.last_ok_at), note: s.note } : { status: 'NONE' } };
       if (a.deep) {
-        if (jobs.current()) out.instagram.deep_check = 'skipped: a search run is using the browser';
-        else out.instagram.deep_check = await bm.withBrowser(async (page) => {
-          const r = await ig.ensureSession(page, cfg.ig);
-          if (r.ok) await bm.saveSession('VALID', 'deep check');
-          else await bm.setSessionStatus(r.state === 'challenge' ? 'CHALLENGE' : 'EXPIRED', r.state);
-          return { ok: r.ok, state: r.state, page: await ig.pageDiagnostics(page) };
-        });
-        out.browser = bm.status();
+        const r = await runBrowserAction('deep_check', {});
+        out.instagram.deep_check = r.isError ? { ok: false, state: r.text } : r.data;
+        if (remote) out.browser = await workerStatus().catch(() => out.browser); else out.browser = bm.status();
       }
       const dc = out.instagram.deep_check;
+      const b = out.browser;
       const text = [`Database: ${out.database.ok ? `OK (schema v${out.database.schema_version}, ${out.database.leads_stored} leads stored)` : 'FAILED - ' + out.database.error}`,
-        `Browser: ${out.browser.running ? 'running' : 'not running (starts on demand)'}`,
+        remote ? `Laptop worker: ${b.online ? `ONLINE (seen ${b.last_seen_s_ago}s ago)` : 'OFFLINE - start it on your laptop (start-worker)'}` : `Browser: ${b.running ? 'running' : 'not running (starts on demand)'}`,
         `Instagram session: ${dc ? (dc.ok ? 'LOGGED IN (verified live)' : `NOT usable: ${dc.state}`) : out.instagram.saved_session.status + (a.deep ? '' : ' (not verified live; pass deep=true)')}`,
-        (!dc?.ok && !out.instagram.credentials_in_env) ? `To log in: open ${assistUrl} and sign in once; the session is stored encrypted.` : null].filter(Boolean).join('\n');
+        (!dc?.ok) ? loginHint() : null].filter(Boolean).join('\n');
       return ok(text, out);
     });
 
-  add('instagram_get_browser_status', 'Browser status', 'Reports the browser process, saved session, current run and daily safety budget.', obj(), RO, async () => {
+  add('instagram_get_browser_status', 'Browser status', 'Reports the browser process (or laptop worker), saved session, current run and daily safety budget.', obj(), RO, async () => {
     const used = (await q("select coalesce(sum(profiles_visited),0)::int as n from search_runs where coalesce(started_at, created_at) >= now() - interval '24 hours'")).rows[0].n;
-    const data = { browser: bm.status(), session: await bm.sessionRow(), active_run: jobs.current(), profile_visits_last_24h: used, daily_budget: cfg.limits.dailyProfileBudget };
-    return ok(`Browser ${data.browser.running ? 'running' : 'idle (closed to save memory)'}; session ${data.session?.status || 'NONE'}; ${used}/${cfg.limits.dailyProfileBudget} profile visits in the last 24h; active run: ${data.active_run?.id || 'none'}.`, data);
+    const active = (await q("select id, status from search_runs where status in ('QUEUED','RUNNING') order by created_at desc limit 1")).rows[0] || null;
+    const remote = cfg.browserMode === 'remote';
+    const data = { mode: cfg.browserMode, browser: remote ? await workerStatus() : bm.status(), session: await bm.sessionRow(), active_run: active, profile_visits_last_24h: used, daily_budget: cfg.limits.dailyProfileBudget };
+    const where = remote ? `Laptop worker ${data.browser.online ? 'online' : 'OFFLINE'}` : `Browser ${data.browser.running ? 'running' : 'idle (closed to save memory)'}`;
+    return ok(`${where}; session ${data.session?.status || 'NONE'}; ${used}/${cfg.limits.dailyProfileBudget} profile visits in the last 24h; active run: ${active ? `${active.id} (${active.status})` : 'none'}.`, data);
   });
 
-  add('instagram_assist_link', 'Human-assist link', 'Returns the link to the live browser page where the owner can log in to Instagram or pass a verification check by hand.', obj(), RO, async () =>
-    ok(`Open ${assistUrl} and enter the owner passphrase. You will see the server browser live: type the Instagram login, complete any verification, then press "Save session".`, { url: assistUrl }));
+  add('instagram_assist_link', 'Login help', 'Explains how the owner logs in to Instagram or passes a verification check by hand.', obj(), RO, async () => {
+    const remote = cfg.browserMode === 'remote';
+    return ok(remote ? 'The browser runs on your laptop. Start the laptop worker (start-worker), log in to Instagram in the Chrome window it opens, and finish any verification there.' : `Open ${assistUrl} and enter the owner passphrase. You will see the server browser live: type the Instagram login, complete any verification, then press "Save session".`, { mode: cfg.browserMode, url: remote ? null : assistUrl });
+  });
 
   add('instagram_search_leads', 'Search Instagram for leads', 'Searches Instagram directly (real browser) for each keyword, optionally combined with each location, opens the matching public profiles, scans bio and recent posts for public emails/phone numbers, and stores every account (status DISCOVERED). Already-known accounts are never duplicated. Returns quickly with the run status; poll with instagram_get_run.',
     obj({
@@ -135,7 +132,9 @@ export function buildTools() {
     }, ['keywords']), RW_WEB, async (a) => {
       const { id } = await jobs.start({ keywords: a.keywords, locations: a.locations || [], maxProfiles: a.max_profiles, postsToScan: a.posts_to_scan, locationMatch: a.location_match || 'prefer' });
       const r = await waitForRun(id, a.wait_seconds ?? 20);
-      return ok(runText(r, assistUrl), { run_id: id, status: r.run.status, progress: r.run.progress, counts: { opened: r.run.profiles_visited, new_leads: r.run.leads_new, already_known: r.run.leads_seen_before } });
+      const w = cfg.browserMode === 'remote' ? await workerStatus().catch(() => null) : null;
+      const offline = w && !w.online && r.active ? '\nThe laptop worker is OFFLINE: the search is queued and starts when you run start-worker on your laptop.' : '';
+      return ok(runText(r, assistUrl) + offline, { run_id: id, status: r.run.status, progress: r.run.progress, counts: { opened: r.run.profiles_visited, new_leads: r.run.leads_new, already_known: r.run.leads_seen_before } });
     });
 
   add('instagram_get_run', 'Get search run', 'Status and results of a search run (latest run if run_id is omitted).', obj({ run_id: { type: 'string', maxLength: 64 } }), RO, async (a) => {
@@ -144,44 +143,13 @@ export function buildTools() {
   });
 
   add('instagram_cancel_run', 'Cancel search run', 'Stops the running search after the profile it is currently reading. Leads already found are kept.', obj({ run_id: { type: 'string', maxLength: 64 } }), RW_DB, async (a) =>
-    jobs.cancel(a.run_id) ? ok('Cancel requested; the run stops after the current profile. Everything found so far is kept.') : bad('No matching active run.'));
+    (await jobs.cancel(a.run_id)) ? ok('Cancel requested; the run stops after the current profile. Everything found so far is kept.') : bad('No matching active run.'));
 
   add('instagram_search_accounts', 'Search accounts (preview)', 'Uses the Instagram search box and lists the matching accounts WITHOUT opening profiles or saving anything. Shows whether each is new, already discovered, or already delivered.',
-    obj({ keyword: { type: 'string', minLength: 2, maxLength: 120 }, location: { type: 'string', maxLength: 80 }, max_results: { type: 'integer', minimum: 1, maximum: 50 } }, ['keyword']), RO_WEB, async (a) => {
-      if (jobs.current()) return bad('A search run is using the browser right now; try again when it finishes.');
-      const query = buildQuery(a.keyword, a.location || null);
-      return bm.withBrowser(async (page) => {
-        const why = await requireSession(page);
-        if (why) return bad(why);
-        const found = await ig.searchAccounts(page, query, { max: a.max_results ?? 25, exclude: [cfg.ig.username] });
-        const known = await getKnownLeads(found.map((f) => f.username));
-        const rows = found.map((f) => ({ username: f.username, display: f.display, state: known.get(f.username)?.status === 'DELIVERED' ? 'already delivered' : known.get(f.username) ? 'already discovered' : 'new' }));
-        return ok(`Instagram search "${query}": ${rows.length} accounts (${rows.filter((r) => r.state === 'new').length} new).\n` + rows.map((r) => `@${r.username} - ${r.display} [${r.state}]`).join('\n'), { query, accounts: rows });
-      });
-    });
+    obj({ keyword: { type: 'string', minLength: 2, maxLength: 120 }, location: { type: 'string', maxLength: 80 }, max_results: { type: 'integer', minimum: 1, maximum: 50 } }, ['keyword']), RO_WEB, (a) => runBrowserAction('search_accounts', a));
 
-  const profileTool = (name, title, description, force) => add(name, title, description,
-    obj({ username: { type: 'string', minLength: 1, maxLength: 200, description: 'Instagram username, @handle or profile URL.' }, keyword: { type: 'string', maxLength: 120 }, location: { type: 'string', maxLength: 80 }, posts_to_scan: { type: 'integer', minimum: 1, maximum: 24 }, save: { type: 'boolean', description: 'Store the account and its contacts in the database (default true).' } }, ['username']), RW_WEB, async (a) => {
-      const u = normUsername(a.username);
-      if (!u) return bad('That is not a valid Instagram username.');
-      if (jobs.current()) return bad('A search run is using the browser right now; try again when it finishes.');
-      return bm.withBrowser(async (page) => {
-        const why = await requireSession(page);
-        if (why) return bad(why);
-        const prof = await ig.openProfile(page, u, { postsToScan: a.posts_to_scan ?? cfg.limits.postsToScan });
-        if (prof.state === 'not_found') return bad(`@${u} does not exist or is not available.`);
-        if (prof.state === 'private' || prof.is_private) return bad(`@${u} is a private account; only public information is collected.`);
-        if (['challenge', 'login_wall', 'rate_limited'].includes(prof.state)) return bad(`Instagram showed "${prof.state}". Open ${assistUrl} to resolve it, or wait if rate limited.`);
-        const an = analyzeProfile(prof, { keyword: a.keyword || null, location: a.location || null });
-        let saved = null;
-        if (a.save !== false) saved = await saveLead({ keyword: a.keyword || null, location: a.location || null, lead: an.lead, contacts: an.contacts, complete: an.complete, postsScanned: prof.postsScanned });
-        const scan = an.contacts.length ? 'FOUND' : an.complete ? 'NOT_FOUND' : 'SCAN_INCOMPLETE';
-        const view = { username: u, profile_url: `${ig.IG}/${u}/`, full_name: prof.full_name, category: prof.category, biography: prof.biography, website: prof.external_url, followers: prof.followers, address: prof.address,
-          contacts: an.contacts.map((c) => ({ kind: c.kind, value: c.value, source: c.source, post: c.source_ref })), contact_scan: scan === 'NOT_FOUND' ? 'not found (bio and ' + prof.postsScanned + ' recent posts scanned)' : scan === 'SCAN_INCOMPLETE' ? 'scan incomplete' : 'found',
-          posts_scanned: prof.postsScanned, extraction: prof.sources, saved: saved ? { lead_id: saved.leadId, new_lead: saved.isNew, status: saved.status } : null };
-        return ok(`@${u}: ${view.full_name || ''} ${view.category ? '(' + view.category + ')' : ''}\nContacts: ${an.contacts.length ? an.contacts.map((c) => `${c.kind} ${c.value} [${c.source}]`).join('; ') : view.contact_scan}\n${saved ? `Saved as ${saved.status}${saved.isNew ? ' (new lead)' : ' (already in database)'}` : 'Not saved.'}`, view);
-      });
-    });
+  const profileTool = (name, title, description) => add(name, title, description,
+    obj({ username: { type: 'string', minLength: 1, maxLength: 200, description: 'Instagram username, @handle or profile URL.' }, keyword: { type: 'string', maxLength: 120 }, location: { type: 'string', maxLength: 80 }, posts_to_scan: { type: 'integer', minimum: 1, maximum: 24 }, save: { type: 'boolean', description: 'Store the account and its contacts in the database (default true).' } }, ['username']), RW_WEB, (a) => runBrowserAction('browse_profile', a));
   profileTool('instagram_browse_profile', 'Browse a profile', 'Opens one public profile in the browser, extracts its details and scans bio + recent posts for public contacts. Saves it as a lead unless save=false.');
   profileTool('instagram_extract_contacts', 'Scan profile for contacts', 'Re-scans one profile (bio, business contact fields, recent post captions) for public emails/phones/WhatsApp and stores the result. Says "not found" only after a complete scan.');
 

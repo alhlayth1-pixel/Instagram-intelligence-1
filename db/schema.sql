@@ -221,3 +221,17 @@ end $$;
 
 insert into schema_migrations (version) values (2) on conflict do nothing;
 insert into schema_migrations (version) values (1) on conflict do nothing;
+
+-- v3: the browser can run on the owner's laptop (worker) while the cloud server only coordinates.
+alter table search_runs add column if not exists cancel_requested boolean not null default false;
+create table if not exists worker_heartbeat (name text primary key, last_seen timestamptz not null default now(), info jsonb not null default '{}'::jsonb);
+create table if not exists browser_commands (
+  id uuid primary key default gen_random_uuid(),
+  kind text not null check (kind in ('deep_check','search_accounts','browse_profile')),
+  args jsonb not null default '{}'::jsonb,
+  status text not null default 'QUEUED' check (status in ('QUEUED','RUNNING','DONE','FAILED')),
+  result jsonb, error text,
+  created_at timestamptz not null default now(), started_at timestamptz, finished_at timestamptz
+);
+create index if not exists browser_commands_status_idx on browser_commands (status, created_at);
+insert into schema_migrations (version) values (3) on conflict do nothing;

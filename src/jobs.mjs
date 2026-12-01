@@ -5,6 +5,7 @@ import { q, recordEvent } from './db.mjs';
 import { cfg } from './config.mjs';
 import * as bm from './browser/manager.mjs';
 import * as ig from './browser/instagram.mjs';
+import { ensureLoggedIn, loginHint } from './browser/session.mjs';
 import { normKeyword, clampInt, normPhone } from './normalize.mjs';
 import { extractContacts, mergeContacts } from './contacts.mjs';
 import { getKnownLeads, saveLead, touchSeen } from './leads.mjs';
@@ -98,6 +99,9 @@ async function finish(id, status, c, error = null) {
   await q('update search_runs set status=$2, finished_at=now(), profiles_visited=$3, accounts_found=$4, leads_new=$5, leads_seen_before=$6, progress=$7::jsonb, error=$8 where id=$1::uuid',
     [id, status, c.visited, c.found, c.newLeads, c.seenBefore, JSON.stringify(c.progress), error]);
 }
+async function isCancelRequested(id) {
+  return (await q('select cancel_requested from search_runs where id = $1::uuid', [id])).rows[0]?.cancel_requested === true;
+}
 async function dailyVisits() {
   return (await q("select coalesce(sum(profiles_visited),0)::int as n from search_runs where coalesce(started_at, created_at) >= now() - interval '24 hours'")).rows[0].n;
 }
@@ -111,22 +115,20 @@ async function execute(runId, params, state) {
     const seenThisRun = new Set();
     let ending = 'COMPLETED', endNote = null;
     await bm.withBrowser(async (page) => {
-      c.progress.phase = 'checking Instagram session';
+      c.progress.phase = cfg.headed ? 'checking Instagram session (log in in the Chrome window if asked)' : 'checking Instagram session';
       await updateRun(runId, c);
-      const sess = await ig.ensureSession(page, cfg.ig);
+      const sess = await ensureLoggedIn(page);
       if (!sess.ok) {
         ending = 'NEEDS_HUMAN';
-        endNote = `Instagram session not usable: ${sess.state}. Open the assist page to log in / pass the check, then start the search again.`;
-        await bm.setSessionStatus(sess.state === 'challenge' ? 'CHALLENGE' : sess.state === 'rate_limited' ? 'BLOCKED' : 'EXPIRED', endNote);
+        endNote = `Instagram session not usable: ${sess.state}. ${loginHint()}`;
         return;
       }
-      await bm.saveSession('VALID', 'session verified');
       const budgetLeft = Math.max(0, cfg.limits.dailyProfileBudget - (await dailyVisits()));
       const cap = Math.min(params.maxProfiles, budgetLeft);
       if (cap < params.maxProfiles) c.progress.note = `Daily safety budget leaves ${budgetLeft} profile visits (limit ${cfg.limits.dailyProfileBudget}/24h).`;
-      const stop = () => state.cancel || c.visited >= cap;
+      const stop = async () => state.cancel || c.visited >= cap || (await isCancelRequested(runId));
       for (const combo of params.combos) {
-        if (stop()) break;
+        if (await stop()) break;
         const query = buildQuery(combo.keyword, combo.location);
         c.progress.phase = `searching Instagram for "${query}"`;
         c.progress.queries.push(query);
@@ -146,7 +148,7 @@ async function execute(runId, params, state) {
         c.found += fresh.length;
         const known = await getKnownLeads(fresh.map((x) => x.username));
         for (const cand of fresh) {
-          if (stop()) break;
+          if (await stop()) break;
           const k = known.get(cand.username);
           if (k && (k.status === 'DELIVERED' || k.contact_status === 'FOUND' || k.contact_status === 'NOT_FOUND')) {
             await touchSeen({ runId, keyword: combo.keyword, location: combo.location, username: cand.username });
@@ -180,7 +182,7 @@ async function execute(runId, params, state) {
         }
         if (ending !== 'COMPLETED') break;
       }
-      if (state.cancel) ending = 'CANCELLED';
+      if (ending === 'COMPLETED' && (state.cancel || (await isCancelRequested(runId)))) ending = 'CANCELLED';
       await bm.saveSession('VALID', 'session ok after run');
     });
     c.progress.phase = 'finished';
@@ -201,6 +203,8 @@ export const jobs = {
 
   async start({ keywords, locations = [], maxProfiles, postsToScan, locationMatch = 'prefer' }) {
     if (current) throw new Error(`A search is already running (run ${current.id}). Check it with instagram_get_run or stop it with instagram_cancel_run.`);
+    const busy = (await q("select id from search_runs where status in ('QUEUED','RUNNING') and created_at > now() - interval '12 hours' limit 1")).rows[0];
+    if (busy) throw new Error(`A search is already queued or running (run ${busy.id}). Check it with instagram_get_run or stop it with instagram_cancel_run.`);
     const kws = [...new Set(keywords.map(normKeyword).filter(Boolean))];
     const locs = [...new Set(locations.map(normKeyword).filter(Boolean))];
     if (!kws.length) throw new Error('Provide at least one keyword.');
@@ -208,16 +212,21 @@ export const jobs = {
     if (combos.length > cfg.limits.maxQueryCombos) throw new Error(`Too many keyword x location combinations (${combos.length}); the limit is ${cfg.limits.maxQueryCombos}.`);
     const params = { keywords: kws, locations: locs, combos, maxProfiles: clampInt(maxProfiles, 1, cfg.limits.maxProfilesPerRun, cfg.limits.defaultProfiles), postsToScan: clampInt(postsToScan, 1, 24, cfg.limits.postsToScan), locationMatch };
     const row = (await q('insert into search_runs (keywords, params) values ($1,$2::jsonb) returning id', [kws, JSON.stringify(params)])).rows[0];
+    if (cfg.browserMode === 'remote') return { id: row.id, params, queued: true }; // the laptop worker picks it up
     const state = { id: row.id, cancel: false };
     current = state;
     execute(row.id, params, state).catch((e) => error('run_unhandled', { message: e.message }));
     return { id: row.id, params };
   },
 
-  cancel(id) {
-    if (!current || (id && current.id !== id)) return false;
-    current.cancel = true;
-    return true;
+  /** Cancel by flag in the database (works for a run on this server and for one on the laptop worker). */
+  async cancel(id) {
+    const r = id
+      ? await q("update search_runs set cancel_requested = true where id = $1::uuid and status in ('QUEUED','RUNNING')", [id])
+      : await q("update search_runs set cancel_requested = true where status in ('QUEUED','RUNNING')");
+    if (current && (!id || current.id === id)) current.cancel = true;
+    await q("update search_runs set status='CANCELLED', finished_at=now() where status='QUEUED' and cancel_requested");
+    return r.rowCount > 0;
   },
 
   async get(id) {
@@ -227,11 +236,23 @@ export const jobs = {
     if (!run) return null;
     const sample = (await q(`select l.username_norm as username, l.full_name, l.category, l.contact_status, l.email, l.phone, l.whatsapp, l.status, srl.was_new, srl.keyword
         from search_run_leads srl join leads l on l.id = srl.lead_id where srl.run_id = $1::uuid order by srl.seen_at desc limit 25`, [run.id])).rows;
-    return { run, leads: sample, active: current?.id === run.id };
+    return { run, leads: sample, active: ['QUEUED', 'RUNNING'].includes(run.status) };
+  },
+
+  /** Laptop worker: take the oldest queued run (never the same run twice). */
+  async claimQueuedRun() {
+    await q("update search_runs set status='CANCELLED', finished_at=now() where status='QUEUED' and cancel_requested");
+    const r = await q("update search_runs set status='RUNNING', started_at=now() where id = (select id from search_runs where status='QUEUED' order by created_at limit 1 for update skip locked) returning id, params");
+    return r.rows[0] || null;
+  },
+  async executeClaimed(run) {
+    const state = { id: run.id, cancel: false };
+    current = state;
+    await execute(run.id, run.params, state);
   },
 
   async recoverOnStart() {
-    const r = await q("update search_runs set status='INTERRUPTED', finished_at=now(), error='Server restarted while this run was active; accounts already found were kept.' where status in ('RUNNING','QUEUED') returning id");
+    const r = await q("update search_runs set status='INTERRUPTED', finished_at=now(), error='The process running this search stopped; accounts already found were kept.' where status = 'RUNNING' returning id");
     if (r.rowCount) warn('runs_marked_interrupted', { count: r.rowCount });
     return r.rowCount;
   },
@@ -240,6 +261,6 @@ export const jobs = {
     if (!current) return;
     const id = current.id;
     current.cancel = true;
-    await q("update search_runs set status='INTERRUPTED', finished_at=now(), error='Server shutting down; accounts already found were kept.' where id=$1::uuid and status in ('RUNNING','QUEUED')", [id]).catch(() => {});
+    await q("update search_runs set status='INTERRUPTED', finished_at=now(), error='Shutting down; accounts already found were kept.' where id=$1::uuid and status in ('RUNNING','QUEUED')", [id]).catch(() => {});
   },
 };
